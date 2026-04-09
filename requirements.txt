@@ -1,0 +1,17 @@
+# ComfyUI-VOID requirements
+#
+# IMPORTANT: VOID requires diffusers>=0.33.1 for CogVideoX support.
+# This is a newer version than ComfyUI ships by default (0.29.x).
+# If other custom nodes break after upgrading, pin them individually.
+#
+# Note: torch, torchvision, safetensors, transformers, numpy, Pillow
+# are already included with ComfyUI and are not listed here.
+
+diffusers>=0.33.1
+einops>=0.7.0
+scikit-image>=0.21.0
+imageio>=2.31.0
+imageio-ffmpeg>=0.4.9
+opencv-python>=4.8.0
+loguru>=0.7.0
+sentencepiece>=0.1.99

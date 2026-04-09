@@ -1,0 +1,27 @@
+{
+  "_class_name": "AutoencoderKLCogVideoX",
+  "in_channels": 3,
+  "out_channels": 3,
+  "down_block_types": [
+    "CogVideoXDownBlock3D",
+    "CogVideoXDownBlock3D",
+    "CogVideoXDownBlock3D",
+    "CogVideoXDownBlock3D"
+  ],
+  "up_block_types": [
+    "CogVideoXUpBlock3D",
+    "CogVideoXUpBlock3D",
+    "CogVideoXUpBlock3D",
+    "CogVideoXUpBlock3D"
+  ],
+  "block_out_channels": [128, 256, 256, 512],
+  "latent_channels": 16,
+  "layers_per_block": 3,
+  "act_fn": "silu",
+  "norm_eps": 1e-6,
+  "norm_num_groups": 32,
+  "temporal_compression_ratio": 4,
+  "sample_height": 480,
+  "sample_width": 720,
+  "scaling_factor": 0.7
+}

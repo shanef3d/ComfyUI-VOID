@@ -2,11 +2,11 @@
 name = "comfyui-void"
 version = "0.1.0"
 description = "ComfyUI nodes for VOID — Video Object and Interaction Deletion (netflix/void-model)"
-license = "Apache-2.0"
+license = "MIT"
 requires-python = ">=3.10"
 
 [project.urls]
-Repository = "https://github.com/netflix/void-model"
+Repository = "https://github.com/shanef3d/ComfyUI-VOID"
 
 [tool.comfy]
 PublisherId = ""

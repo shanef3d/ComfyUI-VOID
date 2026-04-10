@@ -702,7 +702,7 @@ class CogVideoXFunInpaintPipeline(DiffusionPipeline):
                 grid_size=(grid_height, grid_width),
                 temporal_size=base_num_frames,
                 grid_type="slice",
-                max_size=(base_size_height, base_size_width),
+                max_size=(max(base_size_height, grid_height), max(base_size_width, grid_width)),
             )
 
         freqs_cos = freqs_cos.to(device=device)

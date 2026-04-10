@@ -376,6 +376,9 @@ class VoidInference(io.ComfyNode):
         pass2_guidance_scale: float,
         warped_noise_path: str,
     ):
+        # Original input frame count — used to trim padded output back to this length.
+        T = video.shape[0]
+
         # Snap to multiples of 16 (VAE + patch requirement); no resolution cap.
         height = max((height // 16) * 16, 16)
         width  = max((width  // 16) * 16, 16)

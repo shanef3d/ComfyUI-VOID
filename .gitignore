@@ -1,3 +1,6 @@
+# Generated tokenizer cache (populated on first run, not part of the repo)
+configs/t5_tokenizer/
+
 __pycache__/
 *.pyc
 *.pyo

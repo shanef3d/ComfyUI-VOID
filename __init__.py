@@ -11,6 +11,7 @@ Nodes:
     VOID Load Text Encoder — load T5-XXL text encoder
     VOID Loader            — load both pass checkpoints, assemble pipelines
     VOID Inference         — Pass 1 inpainting + optional Pass 2 refinement
+    VOID Quadmask Builder  — compile quadmask from SAM2/SAM3 mask outputs
 """
 
 import os
@@ -43,6 +44,7 @@ from .void_nodes import (
     VoidLoadTextEncoder,
     VoidLoader,
     VoidInference,
+    VoidQuadmaskBuilder,
 )
 
 
@@ -54,6 +56,7 @@ class VoidExtension(ComfyExtension):
             VoidLoadTextEncoder,
             VoidLoader,
             VoidInference,
+            VoidQuadmaskBuilder,
         ]
 
 

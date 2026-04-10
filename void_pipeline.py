@@ -66,6 +66,47 @@ except AttributeError:
     pass  # older PyTorch without fp8 support
 
 
+_TRAINED_WINDOW = 85   # temporal window size the model was trained with
+_MAX_FRAMES     = 197  # hard ceiling for CogVideoX temporal VAE
+
+# RoPE spatial bounds from transformer_config.json:
+#   sample_height=60, sample_width=90, patch_size=2, VAE spatial factor=8
+#   base_size_height = 60 // 2 = 30 patches  →  max pixel H = 30 × 16 = 480
+#   base_size_width  = 90 // 2 = 45 patches  →  max pixel W = 45 × 16 = 720
+# Exceeding these bounds causes a shape mismatch in get_3d_rotary_pos_embed
+# ("slice" mode silently caps freqs, then expand uses the larger grid_size).
+_MAX_SPATIAL_H = 480
+_MAX_SPATIAL_W = 720
+
+
+def snap_to_valid_dims(height: int, width: int) -> tuple:
+    """
+    Scale video dimensions to fit within CogVideoX-Fun V1.5 RoPE bounds,
+    then round DOWN to the nearest multiple of 16.
+
+    The training config (sample_height=60, sample_width=90, patch_size=2)
+    limits the maximum RoPE grid to 30×45 patches, which corresponds to a
+    maximum pixel resolution of 480×720.  Inputs larger than this cause a
+    tensor shape mismatch in get_3d_rotary_pos_embed.  We scale down
+    proportionally (preserving aspect ratio) before snapping to multiples of 16.
+    """
+    scale = min(_MAX_SPATIAL_H / height, _MAX_SPATIAL_W / width, 1.0)
+    h = max(int(height * scale) // 16 * 16, 16)
+    w = max(int(width  * scale) // 16 * 16, 16)
+    return h, w
+
+
+def snap_to_valid_frames(num_frames: int) -> int:
+    """
+    Trim frame count DOWN to the nearest value that satisfies (n−1) % 4 == 0.
+    Capped at _TRAINED_WINDOW (85) — the model's temporal window size.
+    Minimum is 5 frames.
+    """
+    n = min(num_frames, _TRAINED_WINDOW)
+    n = max(((n - 1) // 4) * 4 + 1, 5)
+    return n
+
+
 def _load_json(path: str) -> dict:
     with open(path, "r") as f:
         return json.load(f)
@@ -147,6 +188,9 @@ def load_vae(
     return vae
 
 
+_TOKENIZER_CACHE_DIR = os.path.join(CONFIGS_DIR, "t5_tokenizer")
+
+
 def load_text_encoder(
     t5_path: str,
     weight_dtype: torch.dtype = torch.bfloat16,
@@ -154,17 +198,27 @@ def load_text_encoder(
     """
     Load the T5-v1_1-XXL text encoder and its tokenizer.
 
-    The tokenizer is downloaded from HuggingFace on first use and cached
-    locally by the transformers library (~770 KB).
+    The tokenizer files (~800 KB) are downloaded from HuggingFace on first use
+    and saved to configs/t5_tokenizer/ inside the node pack directory.
+    All subsequent loads use local_files_only=True — no network calls.
 
     Args:
         t5_path: Path to t5xxl_fp8_e4m3fn.safetensors or a standard
                  T5-XXL .safetensors file.
         weight_dtype: Target compute dtype (fp8 weights are cast on load).
     """
-    # Tokenizer: tiny download, cached by HuggingFace after first use
-    print("[VOID] Loading T5 tokenizer (downloading on first use)...")
-    tokenizer = T5Tokenizer.from_pretrained("google/t5-v1_1-xxl")
+    # Tokenizer — load from local cache; download once on first use.
+    if os.path.isdir(_TOKENIZER_CACHE_DIR) and os.listdir(_TOKENIZER_CACHE_DIR):
+        print("[VOID] Loading T5 tokenizer from local cache...")
+        tokenizer = T5Tokenizer.from_pretrained(
+            _TOKENIZER_CACHE_DIR, local_files_only=True
+        )
+    else:
+        print("[VOID] Downloading T5 tokenizer (one-time)...")
+        tokenizer = T5Tokenizer.from_pretrained("google/t5-v1_1-xxl")
+        os.makedirs(_TOKENIZER_CACHE_DIR, exist_ok=True)
+        tokenizer.save_pretrained(_TOKENIZER_CACHE_DIR)
+        print(f"[VOID] Tokenizer cached at {_TOKENIZER_CACHE_DIR}")
 
     # Text encoder architecture
     t5_config = T5Config(**_T5_CONFIG)
@@ -192,17 +246,17 @@ def assemble_pipeline(
     vae: AutoencoderKLCogVideoX,
     text_encoder: T5EncoderModel,
     tokenizer: T5Tokenizer,
-    memory_mode: str = "model_cpu_offload_and_qfloat8",
+    memory_mode: str = "fp8 + cpu offload (~12 GB)",
 ) -> CogVideoXFunInpaintPipeline:
     """
     Build a CogVideoXFunInpaintPipeline from pre-loaded components and
     apply the selected memory optimisation mode.
 
-    Memory modes:
-        model_full_load               — all on GPU, fastest, most VRAM (~40 GB)
-        model_cpu_offload             — offload after use, moderate VRAM (~16 GB)
-        model_cpu_offload_and_qfloat8 — offload + fp8 transformer, least VRAM (~12 GB)
-        sequential_cpu_offload        — layer-by-layer offload, slowest, minimal VRAM
+    Memory modes (must match strings from VoidLoader COMBO):
+        "fp8 + cpu offload (~12 GB)"  — offload + fp8 transformer (~12 GB VRAM)
+        "cpu offload (~16 GB)"        — offload after use (~16 GB VRAM)
+        "full GPU (~40 GB)"           — all on GPU, fastest (~40 GB VRAM)
+        "sequential (~min VRAM)"      — layer-by-layer offload, slowest
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -226,14 +280,14 @@ def assemble_pipeline(
         scheduler=scheduler,
     )
 
-    if memory_mode == "sequential_cpu_offload":
+    if memory_mode == "sequential (~min VRAM)":
         pipeline.enable_sequential_cpu_offload(device=device)
-    elif memory_mode == "model_cpu_offload_and_qfloat8":
+    elif memory_mode == "fp8 + cpu offload (~12 GB)":
         convert_weight_dtype_wrapper(transformer, torch.bfloat16)
         pipeline.enable_model_cpu_offload(device=device)
-    elif memory_mode == "model_cpu_offload":
+    elif memory_mode == "cpu offload (~16 GB)":
         pipeline.enable_model_cpu_offload(device=device)
-    else:  # model_full_load
+    else:  # full GPU (~40 GB)
         pipeline = pipeline.to(device)
 
     # Spatial tiling reduces peak VRAM during VAE encode/decode.

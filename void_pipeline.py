@@ -427,8 +427,13 @@ def preprocess_quadmask(
 
 def _dilate_mask(mask: torch.Tensor, width: int) -> torch.Tensor:
     """
-    Binary morphological dilation on a [T, H, W] mask (values 0-255).
-    Uses skimage for the frame-by-frame dilation.
+    Morphological dilation on a [T, H, W] inverted quadmask (float, values in
+    {0, 63, 128, 192, 255} after inversion in preprocess_quadmask).
+
+    Only the border pixels added by dilation are modified — existing pixel values
+    (primary=255, overlap=192, affected=128, background=0) are preserved.
+    Newly expanded border pixels are set to 128 (the "affected region" level),
+    giving them the softest inpaint signal rather than binarizing the whole mask.
     """
     try:
         import skimage.morphology
@@ -436,20 +441,18 @@ def _dilate_mask(mask: torch.Tensor, width: int) -> torch.Tensor:
         print("[VOID] skimage not found, skipping mask dilation")
         return mask
 
-    mask_np = mask.numpy().astype(np.uint8)
+    mask_np = mask.numpy().astype(np.float32)
     footprint = np.ones((width, width), dtype=bool)
-    dilated = np.stack(
-        [
-            np.where(
-                skimage.morphology.binary_dilation(frame > 127, footprint=footprint),
-                255,
-                0,
-            ).astype(np.uint8)
-            for frame in mask_np
-        ],
-        axis=0,
-    )
-    return torch.from_numpy(dilated.astype(np.float32))
+    frames = []
+    for frame in mask_np:
+        foreground = frame > 0                                          # any non-background pixel
+        expanded   = skimage.morphology.binary_dilation(foreground, footprint=footprint)
+        new_border = expanded & ~foreground                             # pixels added by dilation only
+        result     = frame.copy()
+        result[new_border] = 128.0                                      # "affected region" invert value
+        frames.append(result)
+
+    return torch.from_numpy(np.stack(frames, axis=0))
 
 
 def postprocess_video(output: torch.Tensor) -> torch.Tensor:
@@ -484,6 +487,7 @@ def run_pass1(
     seed: int = 42,
     denoise_strength: float = 1.0,
     negative_prompt: str = NEGATIVE_PROMPT_DEFAULT,
+    step_callback=None,
 ) -> torch.Tensor:
     """
     Run VOID Pass 1 (base inpainting) inference.
@@ -507,24 +511,27 @@ def run_pass1(
     device = _get_pipeline_device(pipeline)
     generator = torch.Generator(device=device).manual_seed(seed)
 
+    call_kwargs = dict(
+        num_frames=num_frames,
+        negative_prompt=negative_prompt,
+        height=height,
+        width=width,
+        generator=generator,
+        guidance_scale=guidance_scale,
+        num_inference_steps=num_inference_steps,
+        video=input_video,
+        mask_video=input_mask,
+        strength=denoise_strength,
+        use_trimask=True,
+        zero_out_mask_region=False,
+        use_vae_mask=True,
+        stack_mask=False,
+    )
+    if step_callback is not None:
+        call_kwargs["callback_on_step_end"] = step_callback
+
     with torch.no_grad():
-        output = pipeline(
-            prompt,
-            num_frames=num_frames,
-            negative_prompt=negative_prompt,
-            height=height,
-            width=width,
-            generator=generator,
-            guidance_scale=guidance_scale,
-            num_inference_steps=num_inference_steps,
-            video=input_video,
-            mask_video=input_mask,
-            strength=denoise_strength,
-            use_trimask=True,
-            zero_out_mask_region=False,
-            use_vae_mask=True,
-            stack_mask=False,
-        ).videos
+        output = pipeline(prompt, **call_kwargs).videos
 
     return output
 
@@ -542,6 +549,7 @@ def run_pass2(
     seed: int = 42,
     warped_noise_path: Optional[str] = None,
     negative_prompt: str = "",
+    step_callback=None,
 ) -> torch.Tensor:
     """
     Run VOID Pass 2 (warped-noise refinement) inference.
@@ -579,27 +587,29 @@ def run_pass2(
     else:
         print("[VOID] Pass 2 running without warped noise (random init).")
 
-    extra = {"latents": latents} if latents is not None else {}
+    call_kwargs = dict(
+        num_frames=num_frames,
+        negative_prompt=negative_prompt,
+        height=height,
+        width=width,
+        generator=generator,
+        guidance_scale=guidance_scale,
+        num_inference_steps=num_inference_steps,
+        video=input_video,
+        mask_video=input_mask,
+        strength=1.0,
+        use_trimask=False,
+        zero_out_mask_region=False,
+        use_vae_mask=True,
+        stack_mask=False,
+    )
+    if latents is not None:
+        call_kwargs["latents"] = latents
+    if step_callback is not None:
+        call_kwargs["callback_on_step_end"] = step_callback
 
     with torch.no_grad():
-        output = pipeline(
-            prompt,
-            num_frames=num_frames,
-            negative_prompt=negative_prompt,
-            height=height,
-            width=width,
-            generator=generator,
-            guidance_scale=guidance_scale,
-            num_inference_steps=num_inference_steps,
-            video=input_video,
-            mask_video=input_mask,
-            strength=1.0,
-            use_trimask=False,
-            zero_out_mask_region=False,
-            use_vae_mask=True,
-            stack_mask=False,
-            **extra,
-        ).videos
+        output = pipeline(prompt, **call_kwargs).videos
 
     return output
 

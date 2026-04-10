@@ -259,12 +259,27 @@ class VoidLoader(io.ComfyNode):
         text_encoder = void_text_encoder["text_encoder"]
         tokenizer    = void_text_encoder["tokenizer"]
 
-        # Transformers are cached; assemble_pipeline is cheap (scheduler + hooks only)
+        # Transformers and assembled pipelines are both cached.
+        # Pipelines must be cached (not just transformers) because enable_model_cpu_offload
+        # registers AlignDevicesHook on the transformer — re-calling assemble_pipeline on
+        # the same transformer object stacks hooks on every queue run, which corrupts
+        # device placement and leaks memory.  Keying by (path, memory_mode) ensures a
+        # new pipeline is only built when the config actually changes.
         transformer1 = _cached_load(p1_path, load_transformer, p1_path, use_vae_mask=True)
-        pipeline1    = assemble_pipeline(transformer1, vae, text_encoder, tokenizer, memory_mode)
+        p1_pipeline_key = os.path.normpath(os.path.abspath(p1_path)) + ":pipeline:" + memory_mode
+        if p1_pipeline_key not in _CACHE:
+            _CACHE[p1_pipeline_key] = assemble_pipeline(transformer1, vae, text_encoder, tokenizer, memory_mode)
+        else:
+            print("[VOID] cache hit: Pass 1 pipeline")
+        pipeline1 = _CACHE[p1_pipeline_key]
 
         transformer2 = _cached_load(p2_path, load_transformer, p2_path, use_vae_mask=True)
-        pipeline2    = assemble_pipeline(transformer2, vae, text_encoder, tokenizer, memory_mode)
+        p2_pipeline_key = os.path.normpath(os.path.abspath(p2_path)) + ":pipeline:" + memory_mode
+        if p2_pipeline_key not in _CACHE:
+            _CACHE[p2_pipeline_key] = assemble_pipeline(transformer2, vae, text_encoder, tokenizer, memory_mode)
+        else:
+            print("[VOID] cache hit: Pass 2 pipeline")
+        pipeline2 = _CACHE[p2_pipeline_key]
 
         return io.NodeOutput({
             "pipeline1":   pipeline1,
@@ -379,9 +394,8 @@ class VoidInference(io.ComfyNode):
         # Original input frame count — used to trim padded output back to this length.
         T = video.shape[0]
 
-        # Snap to multiples of 16 (VAE + patch requirement); no resolution cap.
-        height = max((height // 16) * 16, 16)
-        width  = max((width  // 16) * 16, 16)
+        # Cap to RoPE bounds (480×720) then snap to multiples of 16.
+        height, width = snap_to_valid_dims(height, width)
         num_frames = snap_to_valid_frames(num_frames)
 
         # Free VRAM held by other ComfyUI models before the pipeline runs.
@@ -393,6 +407,7 @@ class VoidInference(io.ComfyNode):
         input_video = preprocess_video(video, height, width, num_frames).to(device)
         input_mask  = preprocess_quadmask(quadmask, height, width, num_frames).to(device)
 
+        interrupt_cb = _make_interrupt_callback()
         pass1_raw    = run_pass1(
             pipeline=pipeline1,
             input_video=input_video,
@@ -406,6 +421,7 @@ class VoidInference(io.ComfyNode):
             seed=seed,
             denoise_strength=denoise_strength,
             negative_prompt=negative_prompt,
+            step_callback=interrupt_cb,
         )
         # Trim output to the original input frame count (temporal padding may have added frames).
         pass1_frames = postprocess_video(pass1_raw)[:T]
@@ -429,6 +445,7 @@ class VoidInference(io.ComfyNode):
                 seed=seed,
                 warped_noise_path=warped_noise_path.strip() or None,
                 negative_prompt="",
+                step_callback=interrupt_cb,
             )
             pass2_frames = postprocess_video(pass2_raw)[:T]
         else:
@@ -556,3 +573,18 @@ class VoidQuadmaskBuilder(io.ComfyNode):
 
 def _infer_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _make_interrupt_callback():
+    """
+    Return a diffusers callback_on_step_end that cancels inference when
+    the user clicks Cancel in ComfyUI.
+
+    ComfyUI sets an internal interrupt flag on cancel; mm.throw_exception_if_processing_interrupted
+    raises an exception if that flag is set.  The exception propagates out of
+    the pipeline.__call__ loop, cleanly aborting the current denoising run.
+    """
+    def _cb(pipe, step: int, timestep, callback_kwargs: dict) -> dict:
+        mm.throw_exception_if_processing_interrupted()
+        return {}
+    return _cb
